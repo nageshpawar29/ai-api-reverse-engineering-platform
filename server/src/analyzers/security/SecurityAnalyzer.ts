@@ -223,6 +223,31 @@ export class SecurityAnalyzer {
               createdAt: new Date().toISOString(),
             });
           }
+
+          // Server-Side Request Forgery (SSRF) risk pattern
+          if (
+            /(?:axios|fetch|http\.get|https\.get|needle|got|superagent|urllib)\s*\(\s*(?:req\.(?:query|body|params)|url|targetUrl|webhookUrl|redirectUrl)/i.test(
+              line
+            ) &&
+            !line.includes('SSRFGuard') &&
+            !line.includes('isSafe') &&
+            !line.includes('whitelist')
+          ) {
+            findings.push({
+              id: `sec-ssrf-${uuidv4().substring(0, 8)}`,
+              projectId,
+              severity: 'high',
+              category: 'Server-Side Request Forgery (SSRF)',
+              title: `Unvalidated Outgoing Request (Potential SSRF) in ${path.basename(filePath)}`,
+              description: `Detected HTTP client dispatching requests to dynamic or user-supplied URLs on line ${lineNum} without strict SSRF validation. Attackers may exploit this to probe internal cloud metadata (169.254.169.254) or intranet resources.`,
+              sourceFile: relPath,
+              lineNumber: lineNum,
+              recommendation:
+                'Validate user-supplied URLs against an allowlist of trusted domains, block private/link-local/metadata IP ranges, and disable automatic redirect following.',
+              detectionType: 'DETECTED',
+              createdAt: new Date().toISOString(),
+            });
+          }
         });
       } catch (err) {}
     }

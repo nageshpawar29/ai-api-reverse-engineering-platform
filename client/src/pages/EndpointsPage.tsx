@@ -23,6 +23,7 @@ import {
   Network,
   Database,
   ShieldAlert,
+  AlertTriangle,
   Cpu,
   CornerDownRight,
   ExternalLink,
@@ -36,6 +37,7 @@ export const EndpointsPage: React.FC = () => {
   const [searchTerm, setSearchTerm] = useState('');
   const [selectedMethod, setSelectedMethod] = useState<string>('ALL');
   const [selectedAuth, setSelectedAuth] = useState<string>('ALL');
+  const [resolutionFilter, setResolutionFilter] = useState<string>('ALL');
   const [expandedEndpointId, setExpandedEndpointId] = useState<string | null>(null);
 
   // Active sub-tab inside expanded endpoint: 'contract' | 'usage' | 'testing'
@@ -61,6 +63,8 @@ export const EndpointsPage: React.FC = () => {
   const models = analysis.models || [];
   const dependencies = analysis.dependencies || [];
 
+  const unresolvedCount = endpoints.filter((ep) => ep.isUnresolved).length;
+
   const filteredEndpoints = endpoints.filter((ep) => {
     const matchesSearch =
       ep.path.toLowerCase().includes(searchTerm.toLowerCase()) ||
@@ -74,7 +78,12 @@ export const EndpointsPage: React.FC = () => {
       (selectedAuth === 'AUTH' && ep.authRequired) ||
       (selectedAuth === 'PUBLIC' && !ep.authRequired);
 
-    return matchesSearch && matchesMethod && matchesAuth;
+    const matchesResolution =
+      resolutionFilter === 'ALL' ||
+      (resolutionFilter === 'RESOLVED' && !ep.isUnresolved) ||
+      (resolutionFilter === 'UNRESOLVED' && ep.isUnresolved);
+
+    return matchesSearch && matchesMethod && matchesAuth && matchesResolution;
   });
 
   const toggleExpand = (id: string, defaultTab?: 'contract' | 'usage' | 'testing') => {
@@ -282,7 +291,21 @@ export const EndpointsPage: React.FC = () => {
           </p>
         </div>
 
-        <div className="flex items-center gap-2">
+        <div className="flex items-center gap-2 flex-wrap">
+          {unresolvedCount > 0 && (
+            <button
+              onClick={() => setResolutionFilter(resolutionFilter === 'UNRESOLVED' ? 'ALL' : 'UNRESOLVED')}
+              className={`text-xs font-mono px-3 py-1.5 rounded-xl border flex items-center gap-1.5 transition-all cursor-pointer ${
+                resolutionFilter === 'UNRESOLVED'
+                  ? 'bg-amber-500/25 border-amber-500/60 text-amber-200 shadow-md shadow-amber-500/20'
+                  : 'bg-amber-500/10 border-amber-500/30 text-amber-400 hover:bg-amber-500/20'
+              }`}
+              title="Click to toggle filtering unresolved routes"
+            >
+              <AlertTriangle className="h-3.5 w-3.5 text-amber-400" />
+              <span>{unresolvedCount} Unresolved</span>
+            </button>
+          )}
           <span className="text-xs font-mono px-3 py-1.5 rounded-xl bg-slate-900 border border-white/10 text-slate-300">
             {filteredEndpoints.length} of {endpoints.length} routes shown
           </span>
@@ -325,6 +348,16 @@ export const EndpointsPage: React.FC = () => {
             <option value="ALL">All Auth States</option>
             <option value="AUTH">Protected Only</option>
             <option value="PUBLIC">Public Only</option>
+          </select>
+
+          <select
+            value={resolutionFilter}
+            onChange={(e) => setResolutionFilter(e.target.value)}
+            className="px-3 py-1.5 rounded-lg bg-slate-900/80 border border-white/[0.08] text-slate-300 text-xs font-mono focus:outline-none focus:border-indigo-500 transition-all"
+          >
+            <option value="ALL">All Resolution Statuses</option>
+            <option value="RESOLVED">Resolved Only ({endpoints.length - unresolvedCount})</option>
+            <option value="UNRESOLVED">Unresolved Only ({unresolvedCount})</option>
           </select>
         </div>
       </div>
@@ -387,6 +420,16 @@ export const EndpointsPage: React.FC = () => {
                       </span>
                     )}
 
+                    {ep.isUnresolved && (
+                      <span
+                        className="inline-flex items-center gap-1 text-[10px] font-mono px-2 py-0.5 rounded bg-amber-500/15 text-amber-300 border border-amber-500/30"
+                        title={ep.unresolvedReason || 'Static analysis detected partial resolution in mount hierarchy, route path, or controller handler.'}
+                      >
+                        <AlertTriangle className="h-3 w-3 text-amber-400" />
+                        <span>Unresolved</span>
+                      </span>
+                    )}
+
                     <span
                       className={`text-[10px] font-mono px-2 py-0.5 rounded ${
                         ep.detectionType === 'DETECTED'
@@ -429,6 +472,22 @@ export const EndpointsPage: React.FC = () => {
                         <div className="flex-1">
                           <div className="text-xs font-semibold text-indigo-300">Business Purpose & Intent</div>
                           <div className="text-xs text-slate-300 mt-0.5 leading-relaxed">{ep.purpose}</div>
+                        </div>
+                      </div>
+                    )}
+
+                    {/* Unresolved Route Notice */}
+                    {ep.isUnresolved && (
+                      <div className="p-3.5 rounded-xl bg-amber-500/10 border border-amber-500/25 flex items-start gap-3">
+                        <AlertTriangle className="h-4 w-4 text-amber-400 flex-shrink-0 mt-0.5" />
+                        <div className="flex-1">
+                          <div className="text-xs font-semibold text-amber-300 flex items-center gap-2">
+                            <span>Unresolved Route Notice</span>
+                            <span className="text-[10px] px-1.5 py-0.2 rounded bg-amber-500/20 text-amber-300 font-mono">Partial Grounding</span>
+                          </div>
+                          <div className="text-xs text-amber-200/90 mt-1 leading-relaxed">
+                            {ep.unresolvedReason || 'Static analysis detected partial resolution in mount hierarchy, dynamic route path, or controller handler.'}
+                          </div>
                         </div>
                       </div>
                     )}

@@ -13,6 +13,7 @@ export interface ControllerAnalysisResult {
   databaseOperations: string[];
   externalCalls: string[];
   summary?: string;
+  handlerFound?: boolean;
 }
 
 export class ControllerAnalyzer {
@@ -101,6 +102,7 @@ export class ControllerAnalyzer {
 
       // If handler was not found by exact name, scan entire file for patterns
       if (!targetFunctionFound) {
+        result.handlerFound = false;
         traverse(ast, {
           VariableDeclarator(pathNode: any) {
             ControllerAnalyzer.inspectVariableForParams(pathNode, paramsMap);
@@ -119,6 +121,7 @@ export class ControllerAnalyzer {
 
       // Convert params map to array
       result.parameters = Array.from(paramsMap.values());
+      result.handlerFound = targetFunctionFound;
 
       // If responses were detected, construct structured objects
       if (responseStatusSet.size > 0) {

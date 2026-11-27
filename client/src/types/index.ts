@@ -66,6 +66,8 @@ export interface ApiEndpoint {
   parameters: ApiParameter[];
   responses: ApiResponse[];
   middleware: string[];
+  isUnresolved?: boolean;
+  unresolvedReason?: string;
   createdAt: string;
 }
 

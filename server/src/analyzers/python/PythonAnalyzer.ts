@@ -39,13 +39,17 @@ export class PythonAnalyzer implements FrameworkAnalyzer {
       try {
         const code = fs.readFileSync(filePath, 'utf-8');
         const relativePath = path.relative(projectDir, filePath);
-        const mountPrefix = mountMap.get(filePath) || mountMap.get(relativePath) || '';
+        const mountInfo = mountMap.get(filePath) || mountMap.get(relativePath) || {
+          prefix: '',
+          isExplicit: false,
+        };
 
         const fileEndpoints = this.extractRoutesFromFile(
           code,
           filePath,
           relativePath,
-          mountPrefix,
+          mountInfo.prefix,
+          mountInfo.isExplicit,
           projectId
         );
 
@@ -74,53 +78,112 @@ export class PythonAnalyzer implements FrameworkAnalyzer {
     };
   }
 
-  private detectMountPrefixes(pyFiles: string[], projectDir: string): Map<string, string> {
-    const mountMap = new Map<string, string>();
+  private detectMountPrefixes(
+    pyFiles: string[],
+    projectDir: string
+  ): Map<string, { prefix: string; isExplicit: boolean }> {
+    const interFileMounts: Array<{ fromFile: string; toFile: string; prefix: string }> = [];
+    const directPrefixes = new Map<string, string>();
 
     for (const file of pyFiles) {
       try {
         const text = fs.readFileSync(file, 'utf-8');
 
-        // FastAPI: app.include_router(auth_router, prefix="/api/v1/auth")
-        const fastapiIncludeRegex = /(?:app|router)\.include_router\s*\(\s*([a-zA-Z0-9_.]+)(?:.*?prefix\s*=\s*["']([^"']+)["'])?/g;
+        // FastAPI: app.include_router(auth_router, prefix="/api/v1/auth") - supports multiline args
+        const fastapiIncludeRegex = /(?:app|router)\.include_router\s*\(\s*([a-zA-Z0-9_.]+)([\s\S]*?)\)/g;
         let match;
         while ((match = fastapiIncludeRegex.exec(text)) !== null) {
           const routerVar = match[1];
-          const prefix = match[2] || '';
-          if (prefix) {
-            // Find where routerVar is imported from
-            const importedPath = this.resolveImport(text, routerVar, file, projectDir);
-            if (importedPath) {
-              mountMap.set(importedPath, prefix);
-            }
+          const argsStr = match[2] || '';
+          const prefMatch = argsStr.match(/prefix\s*=\s*["']([^"']+)["']/);
+          const prefix = prefMatch ? prefMatch[1] : '';
+
+          const importedPath = this.resolveImport(text, routerVar, file, projectDir);
+          if (importedPath) {
+            interFileMounts.push({ fromFile: file, toFile: importedPath, prefix });
           }
         }
 
-        // Flask: app.register_blueprint(auth_bp, url_prefix='/api/v1/auth')
-        const flaskBpRegex = /app\.register_blueprint\s*\(\s*([a-zA-Z0-9_.]+)(?:.*?url_prefix\s*=\s*["']([^"']+)["'])?/g;
+        // Flask: app.register_blueprint(auth_bp, url_prefix='/api/v1/auth') - supports multiline args
+        const flaskBpRegex = /app\.register_blueprint\s*\(\s*([a-zA-Z0-9_.]+)([\s\S]*?)\)/g;
         while ((match = flaskBpRegex.exec(text)) !== null) {
           const bpVar = match[1];
-          const prefix = match[2] || '';
-          if (prefix) {
-            const importedPath = this.resolveImport(text, bpVar, file, projectDir);
-            if (importedPath) {
-              mountMap.set(importedPath, prefix);
-            }
+          const argsStr = match[2] || '';
+          const prefMatch = argsStr.match(/url_prefix\s*=\s*["']([^"']+)["']/);
+          const prefix = prefMatch ? prefMatch[1] : '';
+
+          const importedPath = this.resolveImport(text, bpVar, file, projectDir);
+          if (importedPath) {
+            interFileMounts.push({ fromFile: file, toFile: importedPath, prefix });
           }
         }
 
         // Direct APIRouter prefix: router = APIRouter(prefix="/users")
-        const routerPrefixRegex = /([a-zA-Z0-9_]+)\s*=\s*APIRouter\s*\([^)]*?prefix\s*=\s*["']([^"']+)["']/g;
+        const routerPrefixRegex = /([a-zA-Z0-9_]+)\s*=\s*APIRouter\s*\([\s\S]*?prefix\s*=\s*["']([^"']+)["']/g;
         while ((match = routerPrefixRegex.exec(text)) !== null) {
           const prefix = match[2];
-          if (prefix && !mountMap.has(file)) {
-            mountMap.set(file, prefix);
+          if (prefix) {
+            directPrefixes.set(file, prefix);
           }
         }
       } catch (e) {}
     }
 
-    return mountMap;
+    const result = new Map<string, { prefix: string; isExplicit: boolean }>();
+    const resolvedPrefixes = new Map<string, string>();
+    const explicitFiles = new Set<string>();
+
+    const childFiles = new Set(interFileMounts.map((m) => m.toFile));
+    const entryFiles = pyFiles.filter((f) => {
+      const base = path.basename(f).toLowerCase();
+      return (
+        (base === 'main.py' || base === 'app.py' || base === 'server.py' || base === '__init__.py') &&
+        !childFiles.has(f)
+      );
+    });
+
+    if (entryFiles.length === 0) {
+      pyFiles.forEach((f) => {
+        if (!childFiles.has(f)) entryFiles.push(f);
+      });
+    }
+
+    const queue: Array<{ file: string; prefix: string }> = [];
+    const visited = new Set<string>();
+
+    for (const entry of entryFiles) {
+      explicitFiles.add(entry);
+      const direct = directPrefixes.get(entry) || '';
+      resolvedPrefixes.set(entry, direct);
+      queue.push({ file: entry, prefix: direct });
+    }
+
+    while (queue.length > 0) {
+      const { file: currentFile, prefix: currentPrefix } = queue.shift()!;
+      const outgoing = interFileMounts.filter((m) => m.fromFile === currentFile);
+
+      for (const edge of outgoing) {
+        const directChildPref = directPrefixes.get(edge.toFile) || '';
+        const combined = this.normalizePath(
+          this.normalizePath(currentPrefix + '/' + edge.prefix) + '/' + directChildPref
+        );
+        const sig = `${currentFile}->${edge.toFile}@${combined}`;
+        if (visited.has(sig)) continue;
+        visited.add(sig);
+
+        explicitFiles.add(edge.toFile);
+        resolvedPrefixes.set(edge.toFile, combined);
+        queue.push({ file: edge.toFile, prefix: combined });
+      }
+    }
+
+    for (const file of pyFiles) {
+      const isExplicit = explicitFiles.has(file);
+      const prefix = resolvedPrefixes.get(file) || directPrefixes.get(file) || '';
+      result.set(file, { prefix, isExplicit });
+    }
+
+    return result;
   }
 
   private resolveImport(content: string, identifier: string, currentFile: string, projectDir: string): string | null {
@@ -144,10 +207,16 @@ export class PythonAnalyzer implements FrameworkAnalyzer {
     filePath: string,
     relativePath: string,
     mountPrefix: string,
+    isExplicit: boolean,
     projectId: string
   ): ApiEndpoint[] {
     const endpoints: ApiEndpoint[] = [];
     const lines = code.split('\n');
+    const isUnresolvedMount =
+      !isExplicit &&
+      !relativePath.toLowerCase().endsWith('main.py') &&
+      !relativePath.toLowerCase().endsWith('app.py') &&
+      !relativePath.toLowerCase().endsWith('server.py');
 
     for (let i = 0; i < lines.length; i++) {
       const line = lines[i];
@@ -174,13 +243,16 @@ export class PythonAnalyzer implements FrameworkAnalyzer {
         const statusMatch = line.match(/status_code\s*=\s*(?:status\.HTTP_)?(\d{3})/i);
         const statusCode = statusMatch ? parseInt(statusMatch[1], 10) : (method === 'POST' ? 201 : 200);
 
+        const isFastapiUnresolved = isUnresolvedMount || fullPath.includes('*');
         const ep: ApiEndpoint = {
           id: `ep-${uuidv4().substring(0, 8)}`,
           projectId,
           method,
           path: fullPath,
           summary: docstring || `${method} ${fullPath}`,
-          description: `FastAPI route handled by ${handlerName}() in ${relativePath}`,
+          description: isFastapiUnresolved
+            ? `FastAPI route (${isUnresolvedMount ? 'Unresolved mount hierarchy' : 'Dynamic path'})`
+            : `FastAPI route handled by ${handlerName}() in ${relativePath}`,
           purpose: `Processes ${method} requests for ${fullPath}`,
           controllerName: this.deriveControllerName(relativePath, handlerName),
           handlerFunction: handlerName,
@@ -189,8 +261,12 @@ export class PythonAnalyzer implements FrameworkAnalyzer {
           lineEnd,
           authRequired: hasAuth,
           authType: hasAuth ? 'Bearer (JWT / OAuth2)' : undefined,
-          detectionType: 'DETECTED',
-          confidenceScore: 0.95,
+          detectionType: isFastapiUnresolved ? 'INFERRED' : 'DETECTED',
+          confidenceScore: isFastapiUnresolved ? 0.7 : 0.95,
+          isUnresolved: isFastapiUnresolved,
+          unresolvedReason: isUnresolvedMount
+            ? `Unresolved mount: router file '${relativePath}' is not explicitly included via app.include_router()`
+            : undefined,
           parameters: params,
           responses: [
             {
@@ -232,13 +308,16 @@ export class PythonAnalyzer implements FrameworkAnalyzer {
         const hasAuth = /@(?:login_required|jwt_required|token_required|auth\.login_required)/i.test(contextChunk);
 
         for (const m of methods) {
+          const isFlaskUnresolved = isUnresolvedMount || fullPath.includes('*');
           endpoints.push({
             id: `ep-${uuidv4().substring(0, 8)}`,
             projectId,
             method: m,
             path: fullPath,
             summary: docstring || `${m} ${fullPath}`,
-            description: `Flask route handled by ${handlerName}() in ${relativePath}`,
+            description: isFlaskUnresolved
+              ? `Flask route (${isUnresolvedMount ? 'Unresolved blueprint mount' : 'Dynamic path'})`
+              : `Flask route handled by ${handlerName}() in ${relativePath}`,
             purpose: `Handles ${m} execution for ${fullPath}`,
             controllerName: this.deriveControllerName(relativePath, handlerName),
             handlerFunction: handlerName,
@@ -247,8 +326,12 @@ export class PythonAnalyzer implements FrameworkAnalyzer {
             lineEnd,
             authRequired: hasAuth,
             authType: hasAuth ? 'Session / JWT Auth' : undefined,
-            detectionType: 'DETECTED',
-            confidenceScore: 0.92,
+            detectionType: isFlaskUnresolved ? 'INFERRED' : 'DETECTED',
+            confidenceScore: isFlaskUnresolved ? 0.7 : 0.92,
+            isUnresolved: isFlaskUnresolved,
+            unresolvedReason: isUnresolvedMount
+              ? `Unresolved mount: blueprint file '${relativePath}' is not explicitly registered via app.register_blueprint()`
+              : undefined,
             parameters: params,
             responses: [
               {
@@ -289,8 +372,12 @@ export class PythonAnalyzer implements FrameworkAnalyzer {
           lineStart: i + 1,
           lineEnd: i + 1,
           authRequired: false,
-          detectionType: 'DETECTED',
-          confidenceScore: 0.9,
+          detectionType: isUnresolvedMount ? 'INFERRED' : 'DETECTED',
+          confidenceScore: isUnresolvedMount ? 0.7 : 0.9,
+          isUnresolved: isUnresolvedMount,
+          unresolvedReason: isUnresolvedMount
+            ? `Unresolved Django URL mount: file '${relativePath}' is not linked via urls.py urlpatterns`
+            : undefined,
           parameters: [],
           responses: [
             {
@@ -340,8 +427,12 @@ export class PythonAnalyzer implements FrameworkAnalyzer {
             lineEnd: i + 1,
             authRequired: act.method !== 'GET',
             authType: act.method !== 'GET' ? 'Session / Token' : undefined,
-            detectionType: 'DETECTED',
-            confidenceScore: 0.95,
+            detectionType: isUnresolvedMount ? 'INFERRED' : 'DETECTED',
+            confidenceScore: isUnresolvedMount ? 0.75 : 0.95,
+            isUnresolved: isUnresolvedMount,
+            unresolvedReason: isUnresolvedMount
+              ? `Unresolved DRF router mount: file '${relativePath}' is not linked to main urls.py`
+              : undefined,
             parameters: act.subpath.includes('{id}')
               ? [
                   {

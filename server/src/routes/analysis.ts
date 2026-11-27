@@ -6,6 +6,7 @@ import axios from 'axios';
 import { IngestionService } from '../services/IngestionService.js';
 import { db } from '../db/index.js';
 import { AppError } from '../middleware/errorHandler.js';
+import { SSRFGuard } from '../security/SSRFGuard.js';
 
 export const analysisRouter = Router();
 
@@ -104,45 +105,61 @@ analysisRouter.post('/:id/reanalyze', async (req: Request, res: Response, next: 
   }
 });
 
-// POST /api/analysis/proxy-test (Interactive API Playground Proxy with SSRF Defense)
+// POST /api/analysis/proxy-test (Interactive API Playground Proxy with Hardened SSRF Defense)
 analysisRouter.post('/proxy-test', async (req: Request, res: Response, next: NextFunction) => {
   try {
     const { method, url, headers, body } = req.body;
     if (!url) throw new AppError('Target URL is required', 400);
 
-    // SSRF Guard: Prevent access to AWS/GCP/cloud metadata IPs (169.254.169.254)
-    const parsedUrl = new URL(url);
-    const host = parsedUrl.hostname;
+    // Hardened SSRF Guard: Protocol validation, link-local, cloud metadata, port restriction, and DNS resolution
+    const validation = await SSRFGuard.validateUrl(url, {
+      allowLocalhost: true, // Allow developers to live-test local microservice backends in Playground
+      maxTimeoutMs: 8000,
+    });
 
-    if (
-      host === '169.254.169.254' ||
-      host === 'metadata.google.internal' ||
-      host === 'instance-data'
-    ) {
-      throw new AppError('SSRF Protection: Access to cloud metadata IP is blocked.', 403);
+    if (!validation.isSafe) {
+      throw new AppError(`SSRF Security Guard Blocked Request: ${validation.reason}`, 403);
     }
 
-    const clientHeaders = { ...(headers || {}) };
-    delete clientHeaders['host'];
+    const targetUrl = validation.normalizedUrl || url;
+    const sanitizedHeaders = SSRFGuard.sanitizeProxyHeaders(headers);
 
     const targetResponse = await axios({
       method: method || 'GET',
-      url,
-      headers: clientHeaders,
+      url: targetUrl,
+      headers: sanitizedHeaders,
       data: body,
-      timeout: 10000,
-      validateStatus: () => true, // Don't throw on 4xx/5xx
+      timeout: 8000,
+      maxContentLength: 5 * 1024 * 1024, // 5MB maximum response size to prevent DoS
+      maxBodyLength: 5 * 1024 * 1024,
+      maxRedirects: 5,
+      beforeRedirect: (options: any) => {
+        // Intercept and validate redirect locations against SSRF Guard
+        const redirectHost = (options.hostname || '').toLowerCase();
+        const redirectCanonical = SSRFGuard.parseCanonicalIp(redirectHost) || redirectHost;
+        const check = SSRFGuard.isBlockedIp(redirectCanonical, true);
+        if (check.blocked) {
+          throw new AppError(`SSRF Blocked Redirect Target: ${check.reason}`, 403);
+        }
+      },
+      validateStatus: () => true, // Forward all status codes (2xx, 4xx, 5xx) to playground
     });
 
     res.status(targetResponse.status).json({
       status: targetResponse.status,
       headers: targetResponse.headers,
       data: targetResponse.data,
+      securityCheck: {
+        passed: true,
+        resolvedIps: validation.resolvedIps || [],
+        defense: 'SSRFGuard v2.0 (Strict Protocol, Link-Local & Cloud Metadata Isolation)',
+      },
     });
   } catch (err: any) {
-    res.status(502).json({
-      status: 502,
-      error: `Proxy request failed: ${err.message}`,
+    const statusCode = err.statusCode || (err.message?.includes('SSRF') ? 403 : 502);
+    res.status(statusCode).json({
+      status: statusCode,
+      error: `Proxy request rejected: ${err.message}`,
     });
   }
 });

@@ -200,6 +200,8 @@ VALUES ('default-user-id', 'Lead Developer', 'developer@reverse-api.local')
 ON CONFLICT (id) DO NOTHING;
 
 ALTER TABLE api_endpoints ADD COLUMN IF NOT EXISTS raw_data JSONB;
+ALTER TABLE api_endpoints ADD COLUMN IF NOT EXISTS is_unresolved BOOLEAN DEFAULT FALSE;
+ALTER TABLE api_endpoints ADD COLUMN IF NOT EXISTS unresolved_reason TEXT;
 ALTER TABLE models ADD COLUMN IF NOT EXISTS raw_data JSONB;
 ALTER TABLE dependencies ADD COLUMN IF NOT EXISTS raw_data JSONB;
 ALTER TABLE security_findings ADD COLUMN IF NOT EXISTS raw_data JSONB;
@@ -570,8 +572,8 @@ export class DatabaseManager {
             `INSERT INTO api_endpoints (
               id, project_id, method, path, summary, description, purpose,
               controller_name, handler_function, source_file, line_start, line_end,
-              auth_required, auth_type, detection_type, confidence_score, created_at, raw_data
-            ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18)`,
+              auth_required, auth_type, detection_type, confidence_score, is_unresolved, unresolved_reason, created_at, raw_data
+            ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20)`,
             [
               ep.id,
               projectId,
@@ -589,6 +591,8 @@ export class DatabaseManager {
               ep.authType || 'none',
               ep.detectionType || 'DETECTED',
               ep.confidenceScore || 1.0,
+              ep.isUnresolved || false,
+              ep.unresolvedReason || null,
               ep.createdAt || new Date().toISOString(),
               JSON.stringify(ep),
             ]

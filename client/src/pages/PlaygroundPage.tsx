@@ -1190,15 +1190,15 @@ export const PlaygroundPage: React.FC = () => {
                         <span>SSRF Defense Clear</span>
                       </div>
                       <p className="text-[11px] text-emerald-400/80">
-                        Target host has passed local and cloud metadata validation. Calls to AWS/GCP/Azure internal IPs (169.254.169.254) are strictly blocked by the proxy layer.
+                        Target host has passed local and cloud metadata validation. Calls to AWS/GCP/Azure/Alibaba internal IPs (169.254.169.254, 100.100.100.200), link-local subnets, alternative IP encodings, and dangerous service ports are strictly blocked by the SSRFGuard proxy layer.
                       </p>
                     </div>
 
                     <div className="p-3 rounded-xl bg-slate-900 border border-slate-800 space-y-1 text-slate-300">
                       <span className="text-slate-500 block">Proxy Gateway Engine:</span>
-                      <span className="text-white font-bold">Reverse-Engineering Sandboxed Proxy v1.0</span>
+                      <span className="text-white font-bold">Reverse-Engineering Sandboxed Proxy v2.0 (SSRFGuard Hardened)</span>
                       <span className="text-slate-500 block pt-1">Isolation Sandbox:</span>
-                      <span className="text-indigo-400">Node.js Axios Proxy with Host Header Stripping</span>
+                      <span className="text-indigo-400">DNS Rebinding Defense, IMDS/Link-Local Isolation & Header Stripping</span>
                     </div>
                   </div>
                 )}

@@ -5,11 +5,17 @@ import { parse } from '@babel/parser';
 import traverseModule from '@babel/traverse';
 import { ApiEndpoint, ApiParameter, DependencyNode, HttpMethod } from '../../types/index.js';
 import { FrameworkAnalyzer, AnalysisEngineResult } from '../FrameworkAnalyzer.js';
-import { ControllerAnalyzer } from './ControllerAnalyzer.js';
+import { ControllerAnalyzer, ControllerAnalysisResult } from './ControllerAnalyzer.js';
 import { DatabaseAnalyzer } from '../database/DatabaseAnalyzer.js';
 import { SecurityAnalyzer } from '../security/SecurityAnalyzer.js';
 
 const traverse = (traverseModule as any).default || traverseModule;
+
+export interface MountInfo {
+  prefixes: string[];
+  isExplicit: boolean;
+  intraFileRouterPrefixes: Map<string, string>;
+}
 
 export class ExpressAnalyzer implements FrameworkAnalyzer {
   public readonly name = 'Express';
@@ -49,38 +55,42 @@ export class ExpressAnalyzer implements FrameworkAnalyzer {
         }
 
         const relativeFilePath = path.relative(projectDir, filePath);
-        let mountPrefix = routerMountMap.get(filePath) || routerMountMap.get(relativeFilePath) || '';
+        const mountInfo = routerMountMap.get(filePath) || routerMountMap.get(relativeFilePath) || {
+          prefixes: [ExpressAnalyzer.inferMountPrefixFromPath(relativeFilePath) || ''],
+          isExplicit: false,
+          intraFileRouterPrefixes: new Map(),
+        };
 
-        // If no explicit mount found, infer prefix from directory/filename (e.g. routes/users.js -> /api/users)
-        if (!mountPrefix) {
-          mountPrefix = ExpressAnalyzer.inferMountPrefixFromPath(relativeFilePath);
-        }
-
-        let fileEndpoints = this.extractRoutesFromFile(
-          code,
-          filePath,
-          relativeFilePath,
-          mountPrefix,
-          projectDir,
-          projectId,
-          dependencies
-        );
-
-        // Regex fallback if AST didn't yield endpoints
-        if (fileEndpoints.length === 0 && /\.(get|post|put|patch|delete|all|options|head)\s*\(/i.test(code)) {
-          fileEndpoints = this.extractRoutesRegex(
+        for (const mountPrefix of mountInfo.prefixes) {
+          let fileEndpoints = this.extractRoutesFromFile(
             code,
             filePath,
             relativeFilePath,
             mountPrefix,
+            mountInfo.isExplicit,
+            mountInfo.intraFileRouterPrefixes,
+            projectDir,
             projectId,
             dependencies
           );
-        }
 
-        for (const ep of fileEndpoints) {
-          if (!endpoints.some((e) => e.method === ep.method && e.path === ep.path)) {
-            endpoints.push(ep);
+          // Regex fallback if AST didn't yield endpoints
+          if (fileEndpoints.length === 0 && /\.(get|post|put|patch|delete|all|options|head)\s*\(/i.test(code)) {
+            fileEndpoints = this.extractRoutesRegex(
+              code,
+              filePath,
+              relativeFilePath,
+              mountPrefix,
+              mountInfo.isExplicit,
+              projectId,
+              dependencies
+            );
+          }
+
+          for (const ep of fileEndpoints) {
+            if (!endpoints.some((e) => e.method === ep.method && e.path === ep.path)) {
+              endpoints.push(ep);
+            }
           }
         }
       } catch (err) {
@@ -94,6 +104,7 @@ export class ExpressAnalyzer implements FrameworkAnalyzer {
             filePath,
             relativeFilePath,
             mountPrefix,
+            false,
             projectId,
             dependencies
           );
@@ -231,34 +242,42 @@ export class ExpressAnalyzer implements FrameworkAnalyzer {
     return '';
   }
 
-  private detectRouterMounts(projectDir: string, allFiles: string[]): Map<string, string> {
-    const mountMap = new Map<string, string>(); // absoluteFilePath -> prefix
+  private detectRouterMounts(projectDir: string, allFiles: string[]): Map<string, MountInfo> {
+    const interFileEdges: Array<{ fromFile: string; toFile: string; prefix: string; routerVar?: string }> = [];
+    const intraFileEdges = new Map<string, Array<{ parentRouter: string; childRouter: string; prefix: string }>>();
+    const fileCreatedApp = new Set<string>();
 
     for (const filePath of allFiles) {
       try {
         const code = fs.readFileSync(filePath, 'utf-8');
+        if (/express\s*\(\s*\)|createApp\s*\(|createServer\s*\(|new\s+App\s*\(|koa\s*\(\s*\)/i.test(code)) {
+          fileCreatedApp.add(filePath);
+        }
+
         if (!code.includes('.use(')) continue;
 
         const importsMap = new Map<string, string>();
+        const localConstants = new Map<string, string>();
+        const localRouters = new Set<string>();
 
-        // Regex extraction for mounts first (handles require in place, custom syntax)
-        const regexMount = /(?:app|router|server|api)\s*\.\s*use\s*\(\s*['"]([^'"]+)['"]\s*,\s*(?:[a-zA-Z0-9_$,\s]+\s*,\s*)?(?:require\s*\(\s*['"]([^'"]+)['"]\s*\)|([a-zA-Z0-9_$]+))/g;
+        // Regex extraction for mounts first (handles inline requires, chained mounts)
+        const regexMount = /(?:app|router|server|api|[a-zA-Z0-9_$]+)\s*\.\s*use\s*\(\s*(?:['"]([^'"]+)['"]\s*,\s*)?(?:[a-zA-Z0-9_$,\s]+\s*,\s*)?(?:require\s*\(\s*['"]([^'"]+)['"]\s*\)|([a-zA-Z0-9_$]+))/g;
         let rMatch;
         while ((rMatch = regexMount.exec(code)) !== null) {
-          const prefix = rMatch[1];
+          const prefix = rMatch[1] || '/';
           const directRequire = rMatch[2];
           const identifier = rMatch[3];
 
           const importPath = directRequire || (identifier ? importsMap.get(identifier) : undefined);
           if (importPath) {
-            const resolved = ExpressAnalyzer.resolveRelativePath(path.dirname(filePath), importPath);
-            if (resolved) {
-              mountMap.set(resolved, prefix);
+            const resolved = ExpressAnalyzer.resolveRelativePath(path.dirname(filePath), importPath, projectDir);
+            if (resolved && resolved !== filePath) {
+              interFileEdges.push({ fromFile: filePath, toFile: resolved, prefix, routerVar: identifier });
             }
           }
         }
 
-        // AST extraction
+        // Full AST extraction for precise constants, imports, and nested router mounts
         const ast = parse(code, {
           sourceType: 'module',
           plugins: ['typescript', 'jsx', 'decorators-legacy'],
@@ -274,13 +293,33 @@ export class ExpressAnalyzer implements FrameworkAnalyzer {
             });
           },
           VariableDeclarator(p: any) {
+            const name = p.node.id?.name;
+            const init = p.node.init;
+            if (!name || !init) return;
+
+            // Track require statements
             if (
-              p.node.init?.type === 'CallExpression' &&
-              p.node.init.callee?.name === 'require' &&
-              p.node.init.arguments?.[0]?.value &&
-              p.node.id?.name
+              init.type === 'CallExpression' &&
+              init.callee?.name === 'require' &&
+              init.arguments?.[0]?.value
             ) {
-              importsMap.set(p.node.id.name, p.node.init.arguments[0].value);
+              importsMap.set(name, init.arguments[0].value);
+            }
+
+            // Track constant string/template literals for mount prefixes
+            if (init.type === 'StringLiteral') {
+              localConstants.set(name, init.value);
+            } else if (init.type === 'TemplateLiteral' && init.quasis?.length > 0) {
+              localConstants.set(name, init.quasis[0].value.raw);
+            }
+
+            // Track router variables (e.g. const authRouter = express.Router())
+            if (
+              init.type === 'CallExpression' &&
+              (init.callee?.name === 'Router' ||
+                (init.callee?.type === 'MemberExpression' && init.callee.property?.name === 'Router'))
+            ) {
+              localRouters.add(name);
             }
           },
           CallExpression(p: any) {
@@ -288,38 +327,87 @@ export class ExpressAnalyzer implements FrameworkAnalyzer {
             if (
               callee?.type === 'MemberExpression' &&
               callee.property?.name === 'use' &&
-              p.node.arguments?.length >= 2
+              p.node.arguments?.length >= 1
             ) {
-              const prefixArg = p.node.arguments[0];
-              const lastArg = p.node.arguments[p.node.arguments.length - 1];
+              const callerRouter = callee.object?.name || 'app';
 
-              let prefix = '';
-              if (prefixArg.type === 'StringLiteral') {
-                prefix = prefixArg.value;
-              } else if (prefixArg.type === 'TemplateLiteral' && prefixArg.quasis?.length > 0) {
-                prefix = prefixArg.quasis[0].value.raw;
+              // Extract prefix(es) and router target(s)
+              const extractedPrefixes: string[] = [];
+              let routerArgs: any[] = [];
+
+              const firstArg = p.node.arguments[0];
+              const isFirstArgPrefix =
+                firstArg.type === 'StringLiteral' ||
+                firstArg.type === 'TemplateLiteral' ||
+                (firstArg.type === 'Identifier' && localConstants.has(firstArg.name)) ||
+                firstArg.type === 'ArrayExpression';
+
+              if (isFirstArgPrefix) {
+                if (firstArg.type === 'StringLiteral') {
+                  extractedPrefixes.push(firstArg.value);
+                } else if (firstArg.type === 'TemplateLiteral' && firstArg.quasis?.length > 0) {
+                  extractedPrefixes.push(firstArg.quasis[0].value.raw);
+                } else if (firstArg.type === 'Identifier') {
+                  extractedPrefixes.push(localConstants.get(firstArg.name)!);
+                } else if (firstArg.type === 'ArrayExpression') {
+                  firstArg.elements.forEach((el: any) => {
+                    if (el?.type === 'StringLiteral') extractedPrefixes.push(el.value);
+                    else if (el?.type === 'Identifier' && localConstants.has(el.name)) {
+                      extractedPrefixes.push(localConstants.get(el.name)!);
+                    }
+                  });
+                }
+                routerArgs = p.node.arguments.slice(1);
+              } else {
+                // app.use(router) without explicit path prefix mounts at root '/'
+                extractedPrefixes.push('/');
+                routerArgs = p.node.arguments;
               }
 
-              if (prefix) {
-                let importSource: string | undefined;
+              if (extractedPrefixes.length === 0) extractedPrefixes.push('/');
 
-                if (lastArg.type === 'Identifier') {
-                  importSource = importsMap.get(lastArg.name);
-                } else if (
-                  lastArg.type === 'CallExpression' &&
-                  lastArg.callee?.name === 'require' &&
-                  lastArg.arguments?.[0]?.value
-                ) {
-                  importSource = lastArg.arguments[0].value;
-                }
+              for (const pref of extractedPrefixes) {
+                for (const rArg of routerArgs) {
+                  let importSource: string | undefined;
+                  let routerIdent: string | undefined;
 
-                if (importSource) {
-                  const resolvedPath = ExpressAnalyzer.resolveRelativePath(
-                    path.dirname(filePath),
-                    importSource
-                  );
-                  if (resolvedPath) {
-                    mountMap.set(resolvedPath, prefix);
+                  if (rArg.type === 'Identifier') {
+                    routerIdent = rArg.name;
+                    importSource = importsMap.get(rArg.name);
+
+                    // Intra-file router mount: e.g. apiRouter.use('/users', userRouter)
+                    if (localRouters.has(rArg.name)) {
+                      if (!intraFileEdges.has(filePath)) {
+                        intraFileEdges.set(filePath, []);
+                      }
+                      intraFileEdges.get(filePath)!.push({
+                        parentRouter: callerRouter,
+                        childRouter: rArg.name,
+                        prefix: pref,
+                      });
+                    }
+                  } else if (
+                    rArg.type === 'CallExpression' &&
+                    rArg.callee?.name === 'require' &&
+                    rArg.arguments?.[0]?.value
+                  ) {
+                    importSource = rArg.arguments[0].value;
+                  }
+
+                  if (importSource) {
+                    const resolvedPath = ExpressAnalyzer.resolveRelativePath(
+                      path.dirname(filePath),
+                      importSource,
+                      projectDir
+                    );
+                    if (resolvedPath && resolvedPath !== filePath) {
+                      interFileEdges.push({
+                        fromFile: filePath,
+                        toFile: resolvedPath,
+                        prefix: pref,
+                        routerVar: routerIdent,
+                      });
+                    }
                   }
                 }
               }
@@ -331,7 +419,104 @@ export class ExpressAnalyzer implements FrameworkAnalyzer {
       }
     }
 
-    return mountMap;
+    // Hierarchical Multi-Level Mount Propagation
+    const result = new Map<string, MountInfo>();
+    const resolvedPrefixes = new Map<string, Set<string>>();
+    const explicitFiles = new Set<string>();
+
+    // Identify entry files (files that create Express app, or top-level files not mounted by others)
+    const mountedChildFiles = new Set(interFileEdges.map((e) => e.toFile));
+    const entryFiles = allFiles.filter((f) => {
+      if (fileCreatedApp.has(f)) return true;
+      const base = path.basename(f).toLowerCase();
+      if (
+        (base.startsWith('app.') ||
+          base.startsWith('server.') ||
+          base.startsWith('index.') ||
+          base.startsWith('main.')) &&
+        !mountedChildFiles.has(f)
+      ) {
+        return true;
+      }
+      return false;
+    });
+
+    if (entryFiles.length === 0) {
+      allFiles.forEach((f) => {
+        if (!mountedChildFiles.has(f)) entryFiles.push(f);
+      });
+    }
+
+    // BFS queue: { file, currentPrefix }
+    const queue: Array<{ file: string; prefix: string }> = [];
+    const visitedEdges = new Set<string>();
+
+    for (const entry of entryFiles) {
+      explicitFiles.add(entry);
+      if (!resolvedPrefixes.has(entry)) resolvedPrefixes.set(entry, new Set());
+      resolvedPrefixes.get(entry)!.add('');
+      queue.push({ file: entry, prefix: '' });
+    }
+
+    while (queue.length > 0) {
+      const { file: currentFile, prefix: currentPrefix } = queue.shift()!;
+      const outgoing = interFileEdges.filter((e) => e.fromFile === currentFile);
+
+      for (const edge of outgoing) {
+        const fullChildPrefix = ExpressAnalyzer.combinePaths(currentPrefix, edge.prefix);
+        const edgeSignature = `${currentFile}-->${edge.toFile}@${fullChildPrefix}`;
+
+        if (visitedEdges.has(edgeSignature)) continue;
+        visitedEdges.add(edgeSignature);
+
+        explicitFiles.add(edge.toFile);
+        if (!resolvedPrefixes.has(edge.toFile)) {
+          resolvedPrefixes.set(edge.toFile, new Set());
+        }
+        resolvedPrefixes.get(edge.toFile)!.add(fullChildPrefix);
+
+        queue.push({ file: edge.toFile, prefix: fullChildPrefix });
+      }
+    }
+
+    // Compute intra-file router prefixes for each file
+    const intraFileRouterPrefixesMap = new Map<string, Map<string, string>>();
+    for (const [file, edges] of intraFileEdges.entries()) {
+      const varPrefixMap = new Map<string, string>();
+      for (const e of edges) {
+        const parentPref = varPrefixMap.get(e.parentRouter) || '';
+        const combined = ExpressAnalyzer.combinePaths(parentPref, e.prefix);
+        varPrefixMap.set(e.childRouter, combined);
+      }
+      intraFileRouterPrefixesMap.set(file, varPrefixMap);
+    }
+
+    // Assemble final MountInfo for all files
+    for (const filePath of allFiles) {
+      const relPath = path.relative(projectDir, filePath);
+      const isExplicit = explicitFiles.has(filePath);
+      let prefixes: string[] = [];
+
+      if (isExplicit && resolvedPrefixes.has(filePath) && resolvedPrefixes.get(filePath)!.size > 0) {
+        prefixes = Array.from(resolvedPrefixes.get(filePath)!);
+      } else {
+        const inferred = ExpressAnalyzer.inferMountPrefixFromPath(relPath);
+        prefixes = [inferred || ''];
+      }
+
+      const intra = intraFileRouterPrefixesMap.get(filePath) || new Map<string, string>();
+
+      const info: MountInfo = {
+        prefixes,
+        isExplicit,
+        intraFileRouterPrefixes: intra,
+      };
+
+      result.set(filePath, info);
+      result.set(relPath, info);
+    }
+
+    return result;
   }
 
   private extractRoutesFromFile(
@@ -339,6 +524,8 @@ export class ExpressAnalyzer implements FrameworkAnalyzer {
     filePath: string,
     relativeFilePath: string,
     mountPrefix: string,
+    isExplicitMount: boolean,
+    intraFileRouterPrefixes: Map<string, string>,
     projectDir: string,
     projectId: string,
     dependencies: DependencyNode[]
@@ -356,8 +543,10 @@ export class ExpressAnalyzer implements FrameworkAnalyzer {
       /\.(use)\s*\([^)]*(auth|verify|token|protect|jwt|passport|guard|session|security)/i.test(code) ||
       /jwt\.verify|req\.headers\.authorization|req\.user|passport\.authenticate/i.test(code);
 
-    // Find imports to resolve controller files
+    // Find imports and local string constants to resolve paths and controller files
     const importsMap = new Map<string, string>();
+    const localConstants = new Map<string, string>();
+
     traverse(ast, {
       ImportDeclaration(p: any) {
         const src = p.node.source?.value;
@@ -368,13 +557,22 @@ export class ExpressAnalyzer implements FrameworkAnalyzer {
         });
       },
       VariableDeclarator(p: any) {
+        const name = p.node.id?.name;
+        const init = p.node.init;
+        if (!name || !init) return;
+
         if (
-          p.node.init?.type === 'CallExpression' &&
-          p.node.init.callee?.name === 'require' &&
-          p.node.init.arguments?.[0]?.value &&
-          p.node.id?.name
+          init.type === 'CallExpression' &&
+          init.callee?.name === 'require' &&
+          init.arguments?.[0]?.value
         ) {
-          importsMap.set(p.node.id.name, p.node.init.arguments[0].value);
+          importsMap.set(name, init.arguments[0].value);
+        }
+
+        if (init.type === 'StringLiteral') {
+          localConstants.set(name, init.value);
+        } else if (init.type === 'TemplateLiteral' && init.quasis?.length > 0) {
+          localConstants.set(name, init.quasis[0].value.raw);
         }
       },
     });
@@ -410,24 +608,52 @@ export class ExpressAnalyzer implements FrameworkAnalyzer {
 
         let routePath = '/';
         let handlerStartIndex = 1;
+        let isDynamicPath = false;
+        let dynamicPathReason: string | undefined = undefined;
 
         if (isChainedRoute) {
           // In chained .route('/path').get(handler), the path is in obj.arguments[0]
           const chainPathArg = obj.arguments?.[0];
-          routePath = ExpressAnalyzer.extractPathFromArg(chainPathArg) || '/';
+          const extracted = ExpressAnalyzer.extractPathFromArg(chainPathArg, localConstants);
+          if (extracted !== null) {
+            routePath = extracted;
+          } else if (chainPathArg) {
+            const paramName = chainPathArg.name || chainPathArg.property?.name || 'dynamic';
+            routePath = `/:${paramName.toLowerCase()}`;
+            isDynamicPath = true;
+            dynamicPathReason = 'Dynamic route path in .route(): expression could not be statically resolved';
+          }
           handlerStartIndex = 0; // all args in .get() are middleware/handlers
         } else {
           // Standard router.get('/path', handler)
           const pathArg = args[0];
-          const extracted = ExpressAnalyzer.extractPathFromArg(pathArg);
+          const extracted = ExpressAnalyzer.extractPathFromArg(pathArg, localConstants);
           if (extracted !== null) {
             routePath = extracted;
             handlerStartIndex = 1;
           } else {
-            // First argument is not a path string; might be middleware or identifier
-            if (!isKnownRouter) return;
-            routePath = '/';
-            handlerStartIndex = 0;
+            if (pathArg?.type === 'Identifier') {
+              if (localConstants.has(pathArg.name)) {
+                routePath = localConstants.get(pathArg.name)!;
+                handlerStartIndex = 1;
+              } else {
+                routePath = `/:${pathArg.name.toLowerCase()}`;
+                isDynamicPath = true;
+                dynamicPathReason = `Dynamic route path: identifier '${pathArg.name}' could not be resolved statically`;
+                handlerStartIndex = 1;
+              }
+            } else if (pathArg?.type === 'MemberExpression') {
+              const prop = pathArg.property?.name || 'dynamic';
+              routePath = `/:${prop.toLowerCase()}`;
+              isDynamicPath = true;
+              dynamicPathReason = `Dynamic route path: property expression '${prop}' could not be resolved statically`;
+              handlerStartIndex = 1;
+            } else {
+              // First argument is not a path string; might be middleware or identifier
+              if (!isKnownRouter) return;
+              routePath = '/';
+              handlerStartIndex = 0;
+            }
           }
         }
 
@@ -435,8 +661,12 @@ export class ExpressAnalyzer implements FrameworkAnalyzer {
           return;
         }
 
-        // Full route path combined with mount prefix
-        const fullPath = ExpressAnalyzer.combinePaths(mountPrefix, routePath);
+        // Full route path combined with mount prefix and intra-file router prefix
+        const intraPrefix = intraFileRouterPrefixes?.get(objName);
+        const effectiveMount = intraPrefix
+          ? ExpressAnalyzer.combinePaths(mountPrefix, intraPrefix)
+          : mountPrefix;
+        const fullPath = ExpressAnalyzer.combinePaths(effectiveMount, routePath);
 
         // Middleware and handler
         const middlewareNames: string[] = [];
@@ -525,13 +755,7 @@ export class ExpressAnalyzer implements FrameworkAnalyzer {
         const lineEnd = p.node.loc?.end?.line;
 
         // Analyze controller if external
-        let controllerAnalysis: {
-          parameters: ApiParameter[];
-          responses: any[];
-          serviceCalls: string[];
-          databaseOperations: string[];
-          externalCalls: string[];
-        } = {
+        let controllerAnalysis: ControllerAnalysisResult = {
           parameters: [],
           responses: [],
           serviceCalls: [],
@@ -735,13 +959,35 @@ export class ExpressAnalyzer implements FrameworkAnalyzer {
           });
         });
 
+        // Resolution health audit: Flag unresolved routes (unmounted files, dynamic paths, missing controllers)
+        let isUnresolved = false;
+        let unresolvedReason: string | undefined = undefined;
+
+        if (!isExplicitMount) {
+          isUnresolved = true;
+          unresolvedReason = `Unresolved router mount: router file '${relativeFilePath}' has no explicit app.use() mount in entrypoints; prefix '${effectiveMount}' inferred heuristically`;
+        } else if (isDynamicPath) {
+          isUnresolved = true;
+          unresolvedReason = dynamicPathReason || `Dynamic route path in '${relativeFilePath}' could not be resolved statically`;
+        } else if (controllerName && handlerName !== 'handler' && handlerName !== 'inlineHandler') {
+          if (controllerAnalysis.handlerFound === false) {
+            isUnresolved = true;
+            unresolvedReason = `Unresolved controller: handler implementation '${controllerName}.${handlerName}' could not be located in project source files`;
+          }
+        } else if (methodName === 'all') {
+          isUnresolved = true;
+          unresolvedReason = 'Generic HTTP method: route registered via .all() without specific verb constraint';
+        }
+
         endpoints.push({
           id: endpointId,
           projectId,
           method: normMethod,
           path: fullPath,
           summary: `${normMethod} ${fullPath}`,
-          description: `Discovered endpoint handled by ${controllerName ? `${controllerName}.${handlerName}` : handlerName}`,
+          description: isUnresolved
+            ? `Partially resolved endpoint (${unresolvedReason})`
+            : `Discovered endpoint handled by ${controllerName ? `${controllerName}.${handlerName}` : handlerName}`,
           controllerName,
           handlerFunction: handlerName,
           sourceFile: relativeFilePath,
@@ -749,8 +995,10 @@ export class ExpressAnalyzer implements FrameworkAnalyzer {
           lineEnd,
           authRequired,
           authType: authRequired ? 'bearer' : undefined,
-          detectionType: 'DETECTED',
-          confidenceScore: 1.0,
+          detectionType: isUnresolved ? 'INFERRED' : 'DETECTED',
+          confidenceScore: isUnresolved ? 0.65 : 1.0,
+          isUnresolved,
+          unresolvedReason,
           parameters: controllerAnalysis.parameters,
           responses: controllerAnalysis.responses,
           middleware: middlewareNames,
@@ -767,6 +1015,7 @@ export class ExpressAnalyzer implements FrameworkAnalyzer {
     filePath: string,
     relativeFilePath: string,
     mountPrefix: string,
+    isExplicitMount: boolean,
     projectId: string,
     dependencies: DependencyNode[]
   ): ApiEndpoint[] {
@@ -843,13 +1092,23 @@ export class ExpressAnalyzer implements FrameworkAnalyzer {
         });
       }
 
+      const isDynamic = cleanRoute.includes('${') || cleanRoute.includes('*');
+      const isUnresolved = !isExplicitMount || isDynamic;
+      const unresolvedReason = !isExplicitMount
+        ? `Unresolved router mount: regex route extracted from '${relativeFilePath}' with inferred prefix '${mountPrefix}'`
+        : isDynamic
+        ? `Dynamic regex route path '${cleanRoute}' contains unresolved variables or wildcards`
+        : undefined;
+
       endpoints.push({
         id: endpointId,
         projectId,
         method: normMethod,
         path: fullPath,
         summary: `${normMethod} ${fullPath}`,
-        description: `Discovered endpoint in ${relativeFilePath}`,
+        description: isUnresolved
+          ? `Partially resolved endpoint (${unresolvedReason})`
+          : `Discovered endpoint in ${relativeFilePath}`,
         controllerName: path.basename(relativeFilePath, path.extname(relativeFilePath)),
         handlerFunction: normMethod.toLowerCase(),
         sourceFile: relativeFilePath,
@@ -857,8 +1116,10 @@ export class ExpressAnalyzer implements FrameworkAnalyzer {
         lineEnd: 20,
         authRequired,
         authType: authRequired ? 'bearer' : undefined,
-        detectionType: 'DETECTED',
-        confidenceScore: 0.95,
+        detectionType: isUnresolved ? 'INFERRED' : 'DETECTED',
+        confidenceScore: isUnresolved ? 0.7 : 0.95,
+        isUnresolved,
+        unresolvedReason,
         parameters,
         responses: [
           {
@@ -964,8 +1225,10 @@ export class ExpressAnalyzer implements FrameworkAnalyzer {
             lineEnd: 25,
             authRequired: isProtected,
             authType: isProtected ? 'bearer' : undefined,
-            detectionType: 'DETECTED',
-            confidenceScore: 0.9,
+            detectionType: 'INFERRED',
+            confidenceScore: 0.85,
+            isUnresolved: true,
+            unresolvedReason: `Synthesized contract: inferred from ${path.basename(cFile)}::${fnName}(); route declaration was not explicitly registered in router table`,
             parameters: routePath.includes(':id')
               ? [
                   {
@@ -1014,10 +1277,13 @@ export class ExpressAnalyzer implements FrameworkAnalyzer {
     return endpoints;
   }
 
-  private static extractPathFromArg(arg: any): string | null {
+  private static extractPathFromArg(arg: any, localConstants?: Map<string, string>): string | null {
     if (!arg) return null;
     if (arg.type === 'StringLiteral') {
       return arg.value;
+    }
+    if (arg.type === 'Identifier' && localConstants?.has(arg.name)) {
+      return localConstants.get(arg.name)!;
     }
     if (arg.type === 'TemplateLiteral') {
       let constructed = '';
@@ -1027,15 +1293,19 @@ export class ExpressAnalyzer implements FrameworkAnalyzer {
         constructed += q.value?.raw || '';
         if (idx < exprs.length) {
           const exp = exprs[idx];
-          const paramName = exp.name || exp.property?.name || 'id';
-          constructed += `:${paramName}`;
+          if (exp.type === 'Identifier' && localConstants?.has(exp.name)) {
+            constructed += localConstants.get(exp.name)!;
+          } else {
+            const paramName = exp.name || exp.property?.name || 'id';
+            constructed += `:${paramName}`;
+          }
         }
       });
       return constructed || '/';
     }
     if (arg.type === 'BinaryExpression' && arg.operator === '+') {
-      const left = ExpressAnalyzer.extractPathFromArg(arg.left);
-      const right = ExpressAnalyzer.extractPathFromArg(arg.right);
+      const left = ExpressAnalyzer.extractPathFromArg(arg.left, localConstants);
+      const right = ExpressAnalyzer.extractPathFromArg(arg.right, localConstants);
       if (left !== null || right !== null) {
         return `${left || ''}${right || ''}`;
       }
@@ -1055,19 +1325,70 @@ export class ExpressAnalyzer implements FrameworkAnalyzer {
     return full.replace(/\/+/g, '/') || '/';
   }
 
-  private static resolveRelativePath(baseDir: string, importPath: string): string | null {
-    const extensions = ['.ts', '.js', '.tsx', '.jsx', '/index.ts', '/index.js'];
-    const resolvedBase = path.resolve(baseDir, importPath);
+  private static resolveRelativePath(baseDir: string, importPath: string, projectDir?: string): string | null {
+    if (!importPath || typeof importPath !== 'string') return null;
 
-    if (fs.existsSync(resolvedBase) && fs.statSync(resolvedBase).isFile()) {
-      return resolvedBase;
+    let normalized = importPath.trim();
+    if (projectDir) {
+      if (normalized.startsWith('@/')) {
+        normalized = path.join(projectDir, 'src', normalized.slice(2));
+      } else if (normalized.startsWith('~/')) {
+        normalized = path.join(projectDir, normalized.slice(2));
+      }
     }
 
-    for (const ext of extensions) {
-      const candidate = resolvedBase + ext;
-      if (fs.existsSync(candidate) && fs.statSync(candidate).isFile()) {
-        return candidate;
+    const extensions = [
+      '',
+      '.ts',
+      '.tsx',
+      '.js',
+      '.jsx',
+      '.mjs',
+      '.cjs',
+      '/index.ts',
+      '/index.tsx',
+      '/index.js',
+      '/index.jsx',
+      '/index.mjs',
+      '/index.cjs',
+    ];
+
+    const searchBases = [
+      path.resolve(baseDir, normalized),
+      ...(projectDir
+        ? [
+            path.resolve(projectDir, normalized),
+            path.resolve(projectDir, 'src', normalized),
+          ]
+        : []),
+    ];
+
+    for (const base of searchBases) {
+      for (const ext of extensions) {
+        const candidate = ext ? base + ext : base;
+        try {
+          if (fs.existsSync(candidate) && fs.statSync(candidate).isFile()) {
+            return candidate;
+          }
+        } catch (e) {}
       }
+
+      // Check package.json in directory
+      try {
+        if (fs.existsSync(base) && fs.statSync(base).isDirectory()) {
+          const pkgJson = path.join(base, 'package.json');
+          if (fs.existsSync(pkgJson)) {
+            const pkg = JSON.parse(fs.readFileSync(pkgJson, 'utf-8'));
+            const entry = pkg.main || pkg.module;
+            if (entry) {
+              const fullEntry = path.resolve(base, entry);
+              if (fs.existsSync(fullEntry) && fs.statSync(fullEntry).isFile()) {
+                return fullEntry;
+              }
+            }
+          }
+        }
+      } catch (e) {}
     }
 
     return null;

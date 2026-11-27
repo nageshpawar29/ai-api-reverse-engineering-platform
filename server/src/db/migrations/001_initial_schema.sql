@@ -79,6 +79,8 @@ CREATE TABLE IF NOT EXISTS api_endpoints (
     auth_type VARCHAR(100), -- 'bearer', 'jwt', 'apiKey', 'basic', 'none'
     detection_type VARCHAR(20) DEFAULT 'DETECTED', -- 'DETECTED', 'INFERRED', 'UNKNOWN'
     confidence_score FLOAT DEFAULT 1.0,
+    is_unresolved BOOLEAN DEFAULT FALSE,
+    unresolved_reason TEXT,
     created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
 );
 
