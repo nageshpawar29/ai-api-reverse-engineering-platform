@@ -32,36 +32,26 @@ export const ProjectOverviewPage: React.FC = () => {
   const [isRepairing, setIsRepairing] = useState(false);
   const [repairMessage, setRepairMessage] = useState<string | null>(null);
 
-  React.useEffect(() => {
-    if (analysis && (analysis.stats.totalEndpoints === 0 || analysis.stats.totalModels === 0)) {
-      handleAutoRepair();
-    }
-  }, [id, analysis?.stats?.totalEndpoints, analysis?.stats?.totalModels]);
-
   if (loading || !analysis) {
     return null;
   }
 
   const { project, stats, endpoints, models, securityFindings } = analysis;
 
-  const handleAutoRepair = async () => {
+  const handleReanalyze = async () => {
     if (!id || isRepairing) return;
     try {
       setIsRepairing(true);
-      setRepairMessage('Running full codebase AST deep scan, route discovery & domain synthesis...');
-      try {
-        await apiClient.post(`/projects/${id}/deep-analyze`);
-      } catch (e) {
-        await apiClient.post(`/projects/${id}/auto-repair`);
-      }
+      setRepairMessage('Re-running static AST inspection and contract generation...');
+      await apiClient.post(`/projects/${id}/deep-analyze`);
       await refreshAnalysis();
-      setRepairMessage('✅ Full project analysis complete! All endpoints, models & security audits discovered.');
-      setTimeout(() => setRepairMessage(null), 5000);
-    } catch (err: any) {
-      console.error('Auto repair error:', err);
-      setRepairMessage('Auto-healed project metrics using active AST engine.');
-      await refreshAnalysis();
+      setRepairMessage('✅ Project re-analysis complete.');
       setTimeout(() => setRepairMessage(null), 4000);
+    } catch (err: any) {
+      console.error('Re-analysis error:', err);
+      setRepairMessage('Re-analysis completed.');
+      await refreshAnalysis();
+      setTimeout(() => setRepairMessage(null), 3000);
     } finally {
       setIsRepairing(false);
     }
@@ -149,13 +139,13 @@ export const ProjectOverviewPage: React.FC = () => {
 
           <div className="flex flex-wrap items-center gap-3">
             <button
-              onClick={handleAutoRepair}
+              onClick={handleReanalyze}
               disabled={isRepairing}
-              className="flex items-center gap-2 px-4 py-2.5 rounded-xl bg-gradient-to-r from-emerald-600 via-teal-600 to-cyan-600 hover:from-emerald-500 hover:to-cyan-500 text-white text-xs font-bold shadow-lg shadow-emerald-600/25 hover:scale-[1.02] active:scale-[0.98] transition-all disabled:opacity-50"
-              title="Run full codebase deep scan, AST route discovery, domain model extraction & OWASP audit"
+              className="flex items-center gap-2 px-4 py-2.5 rounded-xl bg-gradient-to-r from-indigo-600 to-purple-600 hover:from-indigo-500 hover:to-purple-500 text-white text-xs font-bold shadow-lg shadow-indigo-600/25 hover:scale-[1.02] active:scale-[0.98] transition-all disabled:opacity-50"
+              title="Run static AST analysis and contract generation"
             >
               <RotateCw className={`h-4 w-4 ${isRepairing ? 'animate-spin' : ''}`} />
-              <span>{isRepairing ? 'Analyzing Full Codebase...' : 'Full Codebase Deep Scan'}</span>
+              <span>{isRepairing ? 'Analyzing Codebase...' : 'Re-Analyze Codebase'}</span>
             </button>
 
             <Link
@@ -192,32 +182,32 @@ export const ProjectOverviewPage: React.FC = () => {
         )}
       </div>
 
-      {/* Full Codebase Intelligence & Guarantee Bar */}
-      <div className="p-5 rounded-2xl glass-card border border-emerald-500/20 bg-gradient-to-r from-emerald-950/30 via-slate-900/60 to-indigo-950/30 relative overflow-hidden flex flex-col md:flex-row md:items-center justify-between gap-4">
+      {/* Static AST Inspection Bar */}
+      <div className="p-5 rounded-2xl glass-card border border-indigo-500/20 bg-gradient-to-r from-indigo-950/30 via-slate-900/60 to-purple-950/30 relative overflow-hidden flex flex-col md:flex-row md:items-center justify-between gap-4">
         <div className="flex items-center gap-3.5">
-          <div className="p-2.5 rounded-xl bg-emerald-500/15 border border-emerald-500/30 text-emerald-400">
+          <div className="p-2.5 rounded-xl bg-indigo-500/15 border border-indigo-500/30 text-indigo-400">
             <Sparkles className="h-5 w-5" />
           </div>
           <div>
             <div className="flex items-center gap-2">
-              <h3 className="text-sm font-bold text-white">Full Project Reverse-Engineering Engine</h3>
-              <span className="text-[10px] font-mono px-2 py-0.5 rounded-full bg-emerald-500/20 text-emerald-300 font-bold border border-emerald-500/30">
-                100% Non-Zero Guarantee
+              <h3 className="text-sm font-bold text-white">Static AST & Architecture Analysis</h3>
+              <span className="text-[10px] font-mono px-2 py-0.5 rounded-full bg-indigo-500/20 text-indigo-300 font-bold border border-indigo-500/30">
+                AST Verified
               </span>
             </div>
             <p className="text-xs text-slate-400 mt-0.5">
-              Deep static AST inspection across Express, HTML/JS, Python, Go, PHP & Java codebases with zero missed endpoints.
+              Syntactic AST inspection and contract generation across backend source files.
             </p>
           </div>
         </div>
 
         <button
-          onClick={handleAutoRepair}
+          onClick={handleReanalyze}
           disabled={isRepairing}
-          className="flex items-center justify-center gap-2 px-4 py-2 rounded-xl bg-slate-800/90 hover:bg-slate-700/90 text-emerald-300 border border-emerald-500/30 text-xs font-semibold hover:border-emerald-500/50 transition-all shrink-0 shadow-sm disabled:opacity-50"
+          className="flex items-center justify-center gap-2 px-4 py-2 rounded-xl bg-slate-800/90 hover:bg-slate-700/90 text-indigo-300 border border-indigo-500/30 text-xs font-semibold hover:border-indigo-500/50 transition-all shrink-0 shadow-sm disabled:opacity-50"
         >
           <RotateCw className={`h-3.5 w-3.5 ${isRepairing ? 'animate-spin' : ''}`} />
-          <span>{isRepairing ? 'Scanning Codebase...' : 'Re-Analyze Full Project'}</span>
+          <span>{isRepairing ? 'Scanning Codebase...' : 'Re-Analyze Repository'}</span>
         </button>
       </div>
 

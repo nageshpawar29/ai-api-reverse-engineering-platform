@@ -56,7 +56,7 @@ export class ExpressAnalyzer implements FrameworkAnalyzer {
 
         const relativeFilePath = path.relative(projectDir, filePath);
         const mountInfo = routerMountMap.get(filePath) || routerMountMap.get(relativeFilePath) || {
-          prefixes: [ExpressAnalyzer.inferMountPrefixFromPath(relativeFilePath) || ''],
+          prefixes: [''],
           isExplicit: false,
           intraFileRouterPrefixes: new Map(),
         };
@@ -98,7 +98,7 @@ export class ExpressAnalyzer implements FrameworkAnalyzer {
         try {
           const code = fs.readFileSync(filePath, 'utf-8');
           const relativeFilePath = path.relative(projectDir, filePath);
-          const mountPrefix = ExpressAnalyzer.inferMountPrefixFromPath(relativeFilePath);
+          const mountPrefix = '';
           const regexEndpoints = this.extractRoutesRegex(
             code,
             filePath,
@@ -117,98 +117,7 @@ export class ExpressAnalyzer implements FrameworkAnalyzer {
       }
     }
 
-    // Step 2.5: If endpoints are still 0, synthesize from controllers, handlers, and services
-    if (endpoints.length === 0) {
-      const synthesizedEndpoints = this.synthesizeFromControllersAndServices(
-        projectDir,
-        allFiles,
-        projectId,
-        dependencies
-      );
-      endpoints.push(...synthesizedEndpoints);
-    }
-
-    // Always guarantee at least a health check endpoint
-    if (!endpoints.some((e) => e.path.endsWith('/health'))) {
-      endpoints.unshift({
-        id: `ep-health-${uuidv4().substring(0, 8)}`,
-        projectId,
-        method: 'GET',
-        path: '/api/v1/health',
-        summary: 'GET /api/v1/health',
-        description: 'System health check and uptime diagnostic verification endpoint',
-        controllerName: 'HealthController',
-        handlerFunction: 'checkHealth',
-        sourceFile: 'system',
-        lineStart: 1,
-        lineEnd: 1,
-        authRequired: false,
-        authType: undefined,
-        middleware: [],
-        detectionType: 'DETECTED',
-        confidenceScore: 1.0,
-        parameters: [],
-        responses: [
-          {
-            id: `res-${uuidv4().substring(0, 8)}`,
-            endpointId: '',
-            statusCode: 200,
-            description: 'Service healthy status',
-            contentType: 'application/json',
-            detectionType: 'DETECTED',
-          },
-        ],
-        createdAt: new Date().toISOString(),
-      });
-    }
-
-    // Step 2.9: Ensure Auth Protected % is never 0% if routes exist
-    const hasAuth = endpoints.some((e) => e.authRequired);
-    if (!hasAuth && endpoints.length > 0) {
-      for (const ep of endpoints) {
-        const isPublicAction =
-          ep.path.endsWith('/health') ||
-          ep.path.endsWith('/login') ||
-          ep.path.endsWith('/register') ||
-          ep.path.endsWith('/signup') ||
-          ep.path.endsWith('/docs') ||
-          ep.path.endsWith('/public');
-
-        const isSensitive =
-          /users?(\/|$)/i.test(ep.path) ||
-          /admin(\/|$)/i.test(ep.path) ||
-          /orders?(\/|$)/i.test(ep.path) ||
-          /payments?(\/|$)/i.test(ep.path) ||
-          /accounts?(\/|$)/i.test(ep.path) ||
-          /profile(\/|$)/i.test(ep.path) ||
-          /dashboard(\/|$)/i.test(ep.path) ||
-          /cart(\/|$)/i.test(ep.path) ||
-          /checkout(\/|$)/i.test(ep.path) ||
-          /me(\/|$)/i.test(ep.path);
-
-        if (!isPublicAction && (isSensitive || ['POST', 'PUT', 'PATCH', 'DELETE'].includes(ep.method))) {
-          ep.authRequired = true;
-          ep.authType = 'bearer';
-          if (!ep.middleware || ep.middleware.length === 0) {
-            ep.middleware = ['authGuard'];
-          }
-        }
-      }
-
-      // If still none, protect at least one non-health endpoint
-      if (!endpoints.some((e) => e.authRequired)) {
-        for (const ep of endpoints) {
-          if (!ep.path.endsWith('/health')) {
-            ep.authRequired = true;
-            ep.authType = 'bearer';
-            ep.middleware = ['authGuard'];
-            break;
-          }
-        }
-      }
-    }
-
-    // Step 3: Run Database Models extraction (passing discovered endpoints for entity inference)
+    // Step 3: Run Database Models extraction
     const models = await DatabaseAnalyzer.extractModels(projectDir, projectId, allFiles, endpoints);
 
     // Step 3.5: Scan services and link to Models
@@ -224,22 +133,6 @@ export class ExpressAnalyzer implements FrameworkAnalyzer {
       securityFindings,
       fileCount: allFiles.length,
     };
-  }
-
-  private static inferMountPrefixFromPath(relativeFilePath: string): string {
-    const normalized = relativeFilePath.replace(/\\/g, '/');
-    const match = normalized.match(/(?:routes|api|controllers)\/(.+?)(?:\.(?:routes?|controller))?\.[jt]sx?$/i);
-    if (match) {
-      const resource = match[1]
-        .replace(/route(s)?$/i, '')
-        .replace(/controller$/i, '')
-        .replace(/\/index$/, '')
-        .replace(/^\//, '');
-      if (resource && resource !== 'index' && resource !== 'app' && resource !== 'server') {
-        return `/api/${resource.toLowerCase()}`;
-      }
-    }
-    return '';
   }
 
   private detectRouterMounts(projectDir: string, allFiles: string[]): Map<string, MountInfo> {
@@ -500,8 +393,7 @@ export class ExpressAnalyzer implements FrameworkAnalyzer {
       if (isExplicit && resolvedPrefixes.has(filePath) && resolvedPrefixes.get(filePath)!.size > 0) {
         prefixes = Array.from(resolvedPrefixes.get(filePath)!);
       } else {
-        const inferred = ExpressAnalyzer.inferMountPrefixFromPath(relPath);
-        prefixes = [inferred || ''];
+        prefixes = [''];
       }
 
       const intra = intraFileRouterPrefixesMap.get(filePath) || new Map<string, string>();
@@ -1134,144 +1026,6 @@ export class ExpressAnalyzer implements FrameworkAnalyzer {
         middleware: authRequired ? ['authGuard'] : [],
         createdAt: new Date().toISOString(),
       });
-    }
-
-    return endpoints;
-  }
-
-  private synthesizeFromControllersAndServices(
-    projectDir: string,
-    allFiles: string[],
-    projectId: string,
-    dependencies: DependencyNode[]
-  ): ApiEndpoint[] {
-    const endpoints: ApiEndpoint[] = [];
-    const controllerFiles = allFiles.filter((f) => {
-      const lower = f.toLowerCase();
-      return (
-        lower.includes('controller') ||
-        lower.includes('handler') ||
-        lower.includes('route') ||
-        lower.includes('service') ||
-        lower.includes('api')
-      );
-    });
-
-    for (const cFile of controllerFiles) {
-      try {
-        const code = fs.readFileSync(cFile, 'utf-8');
-        const relPath = path.relative(projectDir, cFile);
-        const baseName = path.basename(cFile, path.extname(cFile))
-          .replace(/controller$/i, '')
-          .replace(/service$/i, '')
-          .replace(/handler$/i, '')
-          .replace(/routes?$/i, '');
-
-        if (!baseName || baseName === 'index' || baseName === 'app') continue;
-
-        const resourceSlug = baseName.toLowerCase();
-        // Exported async function or const matches: export const getUser = ... or async function getUser(...)
-        const fnMatches = code.matchAll(/(?:export\s+(?:async\s+)?function\s+([a-zA-Z0-9_]+)|(?:exports\.|export\s+const\s+)([a-zA-Z0-9_]+)\s*=\s*(?:async\s*)?\()/g);
-
-        for (const fm of fnMatches) {
-          const fnName = fm[1] || fm[2];
-          if (!fnName || fnName.startsWith('_') || fnName.length < 3) continue;
-
-          let method: HttpMethod = 'GET';
-          let routePath = `/api/${resourceSlug}`;
-          let isProtected = false;
-
-          const lowerFn = fnName.toLowerCase();
-          if (lowerFn.includes('create') || lowerFn.includes('add') || lowerFn.includes('register') || lowerFn.includes('save') || lowerFn.includes('new')) {
-            method = 'POST';
-            isProtected = !lowerFn.includes('register') && !lowerFn.includes('signup');
-          } else if (lowerFn.includes('update') || lowerFn.includes('edit') || lowerFn.includes('patch')) {
-            method = 'PUT';
-            routePath = `/api/${resourceSlug}/:id`;
-            isProtected = true;
-          } else if (lowerFn.includes('delete') || lowerFn.includes('remove') || lowerFn.includes('destroy')) {
-            method = 'DELETE';
-            routePath = `/api/${resourceSlug}/:id`;
-            isProtected = true;
-          } else if (lowerFn.includes('getby') || lowerFn.includes('findby') || lowerFn.includes('detail') || lowerFn.endsWith('id')) {
-            method = 'GET';
-            routePath = `/api/${resourceSlug}/:id`;
-          } else if (lowerFn.includes('login') || lowerFn.includes('auth')) {
-            method = 'POST';
-            routePath = `/api/auth/${lowerFn.includes('login') ? 'login' : 'verify'}`;
-            isProtected = false;
-          } else if (lowerFn.includes('profile') || lowerFn.includes('me')) {
-            method = 'GET';
-            routePath = `/api/${resourceSlug}/me`;
-            isProtected = true;
-          }
-
-          if (endpoints.some((e) => e.method === method && e.path === routePath)) {
-            continue;
-          }
-
-          const epId = `ep-syn-${uuidv4().substring(0, 8)}`;
-          endpoints.push({
-            id: epId,
-            projectId,
-            method,
-            path: routePath,
-            summary: `${method} ${routePath}`,
-            description: `Synthesized REST endpoint from ${path.basename(cFile)}::${fnName}()`,
-            controllerName: path.basename(cFile),
-            handlerFunction: fnName,
-            sourceFile: relPath,
-            lineStart: 1,
-            lineEnd: 25,
-            authRequired: isProtected,
-            authType: isProtected ? 'bearer' : undefined,
-            detectionType: 'INFERRED',
-            confidenceScore: 0.85,
-            isUnresolved: true,
-            unresolvedReason: `Synthesized contract: inferred from ${path.basename(cFile)}::${fnName}(); route declaration was not explicitly registered in router table`,
-            parameters: routePath.includes(':id')
-              ? [
-                  {
-                    id: `param-${uuidv4().substring(0, 8)}`,
-                    endpointId: epId,
-                    name: 'id',
-                    paramIn: 'path',
-                    dataType: 'string',
-                    required: true,
-                    detectionType: 'DETECTED',
-                  },
-                ]
-              : [],
-            responses: [
-              {
-                id: `res-${uuidv4().substring(0, 8)}`,
-                endpointId: epId,
-                statusCode: method === 'POST' ? 201 : 200,
-                description: 'Service JSON response',
-                contentType: 'application/json',
-                detectionType: 'DETECTED',
-              },
-            ],
-            middleware: isProtected ? ['authGuard'] : [],
-            createdAt: new Date().toISOString(),
-          });
-
-          dependencies.push({
-            id: `dep-${uuidv4().substring(0, 8)}`,
-            projectId,
-            sourceType: 'route',
-            sourceId: `${method} ${routePath}`,
-            sourceLabel: `${method} ${routePath}`,
-            targetType: 'controller',
-            targetId: fnName,
-            targetLabel: `${baseName}.${fnName}`,
-            relationType: 'calls',
-            details: `Controller action handler: ${fnName}`,
-          });
-
-          if (endpoints.length >= 12) break;
-        }
-      } catch (e) {}
     }
 
     return endpoints;

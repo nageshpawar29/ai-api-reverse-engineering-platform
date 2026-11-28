@@ -172,7 +172,7 @@ export const DashboardPage: React.FC = () => {
                 <span>Parser Pipeline</span>
                 <Cpu className="h-4 w-4 text-emerald-400" />
               </div>
-              <div className="text-2xl font-extrabold text-white">Multi-Lang</div>
+              <div className="text-2xl font-extrabold text-white">Static AST</div>
               <div className="text-[11px] text-emerald-400 mt-1 font-mono">Babel • AST • Static</div>
             </div>
 

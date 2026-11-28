@@ -87,7 +87,26 @@ async function runTests() {
     throw new Error('Mount resolver failed to bind /api/v1 prefix to sub-routes!');
   }
 
-  console.log('\n  ✓ All Mount Resolver integrity checks passed!');
+  // 3. Verify no fabricated results exist
+  const fakeHealth = result.endpoints.filter((e) => e.sourceFile === 'system');
+  if (fakeHealth.length > 0) {
+    throw new Error('Found fabricated health endpoint with sourceFile=system!');
+  }
+
+  const fakeSecurity = result.securityFindings.filter((s) => s.sourceFile === 'server/app');
+  if (fakeSecurity.length > 0) {
+    throw new Error('Found fabricated security finding with sourceFile=server/app!');
+  }
+
+  console.log(`\n  Fabrication Checks:`);
+  console.log(`    Invented health endpoints: 0 (PASSED)`);
+  console.log(`    Fake security warnings (server/app): 0 (PASSED)`);
+  console.log(`    Real security findings: ${result.securityFindings.length}`);
+  result.securityFindings.forEach((s) => {
+    console.log(`      - ${s.title} at ${s.sourceFile}:${s.lineNumber}`);
+  });
+
+  console.log('\n  ✓ All Mount Resolver & Anti-Fabrication integrity checks passed!');
   console.log('\nALL FIXES VERIFIED SUCCESSFULLY!\n');
 }
 

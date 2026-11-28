@@ -31,7 +31,7 @@ export const Navbar: React.FC = () => {
                   <span>v2.4 AI</span>
                 </span>
               </div>
-              <p className="text-[10px] text-slate-400 font-mono tracking-wide">Multi-Lang AST Engine</p>
+              <p className="text-[10px] text-slate-400 font-mono tracking-wide">Static AST Analysis Engine</p>
             </div>
           </Link>
 
