@@ -103,8 +103,8 @@ export const LandingPage: React.FC = () => {
           {/* Key Stat Pillars */}
           <div className="mt-12 grid grid-cols-2 md:grid-cols-4 gap-4 max-w-4xl mx-auto text-left">
             <div className="p-4 rounded-xl bg-slate-900/50 border border-white/[0.06] backdrop-blur-sm">
-              <div className="text-2xl font-extrabold text-white">100%</div>
-              <div className="text-xs font-semibold text-indigo-300 mt-0.5">Static AST Analysis</div>
+              <div className="text-2xl font-extrabold text-white">AST-Based</div>
+              <div className="text-xs font-semibold text-indigo-300 mt-0.5">Static Analysis</div>
               <div className="text-[11px] text-slate-400 mt-1">Parses code without executing or running untrusted scripts</div>
             </div>
             <div className="p-4 rounded-xl bg-slate-900/50 border border-white/[0.06] backdrop-blur-sm">
@@ -233,7 +233,7 @@ export const LandingPage: React.FC = () => {
                   <div className="text-sky-400 pl-6">get:</div>
                   <div className="text-slate-300 pl-8">summary: "Fetch paginated users directory"</div>
                   <div className="text-slate-300 pl-8">security: [BearerAuth: []]</div>
-                  <div className="text-slate-500 pl-4 italic"># 100% compliant with standard Swagger & Postman tooling</div>
+                  <div className="text-slate-500 pl-4 italic"># Conforms to standard OpenAPI 3.0 and Postman schemas</div>
                 </div>
               )}
 
