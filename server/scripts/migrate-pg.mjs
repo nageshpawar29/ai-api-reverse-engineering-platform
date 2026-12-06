@@ -8,7 +8,9 @@ const __dirname = path.dirname(__filename);
 
 const rawArgs = process.argv.slice(2);
 const syncStoreFlag = rawArgs.includes('--sync-store');
-const positional = rawArgs.filter((a) => !a.startsWith('--'));
+const positional = rawArgs
+  .filter((a) => !a.startsWith('--'))
+  .map((a) => a.trim().replace(/^<+|>+$/g, ''));
 const [sourceUrl, targetUrl] = positional;
 
 if (!sourceUrl || !targetUrl) {
