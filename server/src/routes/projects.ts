@@ -21,7 +21,7 @@ projectsRouter.get('/', async (req: Request, res: Response, next: NextFunction) 
 // GET /api/projects/export-backup - export entire database store as downloadable JSON backup
 projectsRouter.get('/export-backup', async (req: Request, res: Response, next: NextFunction) => {
   try {
-    const store = db.exportStore();
+    const store = await db.exportStore();
     res.setHeader('Content-Type', 'application/json');
     res.setHeader(
       'Content-Disposition',

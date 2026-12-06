@@ -1,9 +1,3 @@
-databases:
-  - name: reverse-api-db
-    databaseName: reverse_api
-    user: reverse_user
-    plan: free
-
 services:
   - type: web
     name: ai-api-reverse-engineering
@@ -19,9 +13,7 @@ services:
       - key: PORT
         value: 10000
       - key: DATABASE_URL
-        fromDatabase:
-          name: reverse-api-db
-          property: connectionString
+        sync: false
       - key: GEMINI_API_KEY
         sync: false
 

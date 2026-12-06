@@ -886,7 +886,51 @@ export class DatabaseManager {
   }
 
   // --- Export & Import Entire Store ---
-  public exportStore(): DatabaseStore {
+  public async exportStore(): Promise<DatabaseStore> {
+    if (this.isPostgresConnected && this.pgPool) {
+      try {
+        const [projRes, epRes, modRes, depRes, secRes, artRes, chatRes] = await Promise.all([
+          this.pgPool.query('SELECT * FROM projects ORDER BY created_at DESC'),
+          this.pgPool.query('SELECT raw_data FROM api_endpoints ORDER BY created_at ASC'),
+          this.pgPool.query('SELECT raw_data FROM models'),
+          this.pgPool.query('SELECT raw_data FROM dependencies'),
+          this.pgPool.query('SELECT raw_data FROM security_findings'),
+          this.pgPool.query('SELECT * FROM generated_artifacts ORDER BY created_at ASC'),
+          this.pgPool.query('SELECT * FROM chat_messages ORDER BY created_at ASC'),
+        ]);
+
+        const pgProjects = projRes.rows.map((r) => this.mapProjectRow(r));
+        const pgEndpoints = epRes.rows.map((r) => r.raw_data).filter(Boolean);
+        const pgModels = modRes.rows.map((r) => r.raw_data).filter(Boolean);
+        const pgDeps = depRes.rows.map((r) => r.raw_data).filter(Boolean);
+        const pgSecurity = secRes.rows.map((r) => r.raw_data).filter(Boolean);
+        const pgArtifacts = artRes.rows.map((r) => this.mapArtifactRow(r));
+        const pgChats: ChatMessage[] = chatRes.rows.map((r) => ({
+          id: r.id,
+          projectId: r.project_id,
+          role: r.role,
+          content: r.content,
+          citations: r.citations || [],
+          createdAt: r.created_at ? new Date(r.created_at).toISOString() : new Date().toISOString(),
+        }));
+
+        if (pgProjects.length > 0) {
+          return {
+            users: this.localStore.users || [],
+            projects: pgProjects,
+            endpoints: pgEndpoints,
+            models: pgModels,
+            dependencies: pgDeps,
+            securityFindings: pgSecurity,
+            artifacts: pgArtifacts,
+            chatMessages: pgChats,
+          };
+        }
+      } catch (err: any) {
+        console.warn('PostgreSQL exportStore failed, falling back to local store:', err.message);
+      }
+    }
+
     return {
       users: this.localStore.users || [],
       projects: this.localStore.projects || [],
@@ -959,14 +1003,65 @@ export class DatabaseManager {
       }
     }
 
+    // Merge chat messages
+    if (Array.isArray(data.chatMessages)) {
+      for (const msg of data.chatMessages) {
+        if (!this.localStore.chatMessages.some((em) => em.id === msg.id)) {
+          this.localStore.chatMessages.push(msg);
+        }
+      }
+    }
+
     // Save to disk
     this.saveLocalStore();
 
-    // If PostgreSQL is connected, sync all projects and records
+    // If PostgreSQL is connected, sync projects and all child entities grouped by projectId
     if (this.isPostgresConnected && this.pgPool) {
       try {
-        for (const proj of this.localStore.projects) {
+        for (const proj of data.projects) {
           await this.createProject(proj);
+
+          const projEndpoints = (data.endpoints || []).filter((e) => e.projectId === proj.id);
+          if (projEndpoints.length > 0) {
+            await this.saveEndpoints(proj.id, projEndpoints);
+          }
+
+          const projModels = (data.models || []).filter((m) => m.projectId === proj.id);
+          if (projModels.length > 0) {
+            await this.saveModels(proj.id, projModels);
+          }
+
+          const projDeps = (data.dependencies || []).filter((d) => d.projectId === proj.id);
+          if (projDeps.length > 0) {
+            await this.saveDependencies(proj.id, projDeps);
+          }
+
+          const projFindings = (data.securityFindings || []).filter((s) => s.projectId === proj.id);
+          if (projFindings.length > 0) {
+            await this.saveSecurityFindings(proj.id, projFindings);
+          }
+
+          const projArtifacts = (data.artifacts || []).filter((a) => a.projectId === proj.id);
+          for (const art of projArtifacts) {
+            await this.saveArtifact(art);
+          }
+
+          const projChats = (data.chatMessages || []).filter((c) => c.projectId === proj.id);
+          for (const msg of projChats) {
+            await this.pgPool.query(
+              `INSERT INTO chat_messages (id, project_id, role, content, citations, created_at)
+               VALUES ($1, $2, $3, $4, $5, $6)
+               ON CONFLICT (id) DO NOTHING`,
+              [
+                msg.id,
+                msg.projectId,
+                msg.role,
+                msg.content,
+                JSON.stringify(msg.citations || []),
+                msg.createdAt || new Date().toISOString(),
+              ]
+            );
+          }
         }
       } catch (err: any) {
         console.warn('PostgreSQL import store sync notice:', err.message);
