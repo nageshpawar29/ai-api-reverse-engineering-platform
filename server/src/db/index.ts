@@ -351,10 +351,8 @@ export class DatabaseManager {
           const countRes = await this.pgPool.query('SELECT COUNT(*) FROM projects');
           const totalInPg = parseInt(countRes.rows[0].count, 10);
           if (totalInPg === 0 && this.localStore.projects.length > 0) {
-            console.log(`🌱 Seeding ${this.localStore.projects.length} initial project(s) into PostgreSQL...`);
-            for (const proj of this.localStore.projects) {
-              await this.createProject(proj);
-            }
+            console.log(`🌱 Seeding ${this.localStore.projects.length} initial project(s) & all analysis data into PostgreSQL...`);
+            await this.importStore(this.localStore);
           }
         } catch (seedErr: any) {
           console.warn('PostgreSQL initial seed notice:', seedErr.message);
